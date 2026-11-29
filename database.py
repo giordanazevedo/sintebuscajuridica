@@ -1,317 +1,502 @@
 """
-Módulo de persistência PostgreSQL para gestão de herdeiros do SINTE-PI.
+Módulo de persistência Firebase Cloud Firestore para gestão de herdeiros do SINTE-PI.
 
-Se DATABASE_URL estiver definida no ambiente, o sistema usa PostgreSQL.
-Caso contrário, o server.py continua usando o arquivo JSON como antes (fallback).
+Como ativar o Firestore (em ordem de prioridade):
+1. Variável de ambiente FIREBASE_CREDENTIALS (ou FIREBASE_SERVICE_ACCOUNT) com o JSON da chave de serviço
+2. Variável FIREBASE_CREDENTIALS_PATH ou GOOGLE_APPLICATION_CREDENTIALS apontando para o arquivo .json
+3. Arquivo local 'firebase-credentials.json' (ou 'firebase_credentials.json') na raiz do projeto
+4. Credenciais nativas do ambiente Google Cloud / Firebase (ADC), quando FIREBASE_PROJECT_ID,
+   USE_FIRESTORE=true ou ambiente gerenciado (K_SERVICE / FUNCTION_TARGET) estiver definido
 
-Cada caso de herdeiro é armazenado como documento JSONB, mantendo a mesma
-estrutura de dados usada pelo frontend — zero mudanças na API.
+Otimizações para o plano gratuito do Firestore (50k leituras/dia, 20k escritas/dia):
+- Cache em memória thread-safe (TTL configurável via FIRESTORE_CACHE_TTL, padrão 300s)
+  invalidado/atualizado imediatamente em toda operação de escrita.
+- Escrita incremental (diff) em salvar_todos(): grava apenas documentos realmente
+  criados ou alterados e remove apenas os deletados, usando WriteBatch (até 450 ops/lote).
+
+Se o Firestore não estiver configurado, o server.py usa o fallback JSON local.
 """
-import os
+import base64
+import copy
+import glob
 import json
+import os
 import threading
+import time
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+COLLECTION_NAME = os.environ.get("FIRESTORE_COLLECTION", "casos_herdeiros").strip() or "casos_herdeiros"
+FIRESTORE_DATABASE = os.environ.get("FIRESTORE_DATABASE", "(default)").strip() or "(default)"
+CACHE_TTL_SECONDS = int(os.environ.get("FIRESTORE_CACHE_TTL", "300"))
+BATCH_LIMIT = 450
 
-# Railway/Heroku usam postgres:// mas psycopg2 requer postgresql://
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+_db_client = None
+_db_lock = threading.Lock()
 
-_pool = None
-_pool_lock = threading.Lock()
-
-
-def usar_postgres():
-    """Retorna True se o banco PostgreSQL está configurado."""
-    return bool(DATABASE_URL)
+# Cache em memória para economizar leituras no plano gratuito e calcular diff em salvar_todos()
+_cache_lock = threading.RLock()
+_cache_by_id = {}       # id -> dict do caso
+_cache_serial = {}      # id -> json string canônica para diff exato
+_cache_loaded = False
+_cache_timestamp = 0.0
 
 
-def get_pool():
-    """Retorna o pool de conexões thread-safe (criando na primeira chamada)."""
-    global _pool
-    if _pool is None:
-        with _pool_lock:
-            if _pool is None:
+def _encontrar_arquivo_credenciais():
+    """Localiza o arquivo de chave de serviço do Firebase, se existir."""
+    for env_key in ("FIREBASE_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS"):
+        caminho = os.environ.get(env_key, "").strip()
+        if caminho and os.path.exists(caminho):
+            return caminho
+
+    for nome in ("firebase-credentials.json", "firebase_credentials.json"):
+        caminho = os.path.join(BASE_DIR, nome)
+        if os.path.exists(caminho):
+            return caminho
+
+    # Também detecta o padrão padrão baixado do Console do Firebase (*firebase-adminsdk*.json)
+    padroes = sorted(glob.glob(os.path.join(BASE_DIR, "*firebase-adminsdk*.json")))
+    if padroes:
+        return padroes[0]
+
+    return ""
+
+
+def _carregar_credenciais_env():
+    """Retorna dict de credenciais JSON (ou Base64 do JSON) se definido em variável de ambiente."""
+    for env_key in ("FIREBASE_CREDENTIALS", "FIREBASE_SERVICE_ACCOUNT"):
+        raw = os.environ.get(env_key, "").strip()
+        if not raw:
+            continue
+        # Remove aspas externas acidentais (ex: coladas em painéis de variáveis)
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+            raw = raw[1:-1].strip()
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("type") == "service_account":
+                return data
+        except Exception:
+            # Tenta decodificar caso tenha sido salvo em Base64
+            try:
+                decoded = base64.b64decode(raw).decode("utf-8")
+                data = json.loads(decoded)
+                if isinstance(data, dict) and data.get("type") == "service_account":
+                    return data
+            except Exception as e:
+                print(f"⚠️ Variável {env_key} não contém um JSON/Base64 válido de conta de serviço: {e}")
+    return None
+
+
+def _is_ambiente_gcp_nativo():
+    """Detecta execução nativa em Firebase / Cloud Run / Cloud Functions / App Hosting."""
+    if os.environ.get("USE_FIRESTORE", "").strip().lower() in ("1", "true", "yes", "sim"):
+        return True
+    if os.environ.get("FIREBASE_PROJECT_ID", "").strip():
+        return True
+    if os.environ.get("K_SERVICE") or os.environ.get("FUNCTION_TARGET") or os.environ.get("FIREBASE_CONFIG"):
+        return True
+    return False
+
+
+def usar_firestore():
+    """Retorna True se o Firebase Cloud Firestore está configurado."""
+    if os.environ.get("DISABLE_FIRESTORE", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    return bool(
+        _carregar_credenciais_env()
+        or _encontrar_arquivo_credenciais()
+        or _is_ambiente_gcp_nativo()
+    )
+
+
+def usar_banco():
+    """Retorna True se há um banco em nuvem configurado (Firebase Firestore)."""
+    return usar_firestore()
+
+
+# Alias de compatibilidade com código legado que chamava db.usar_postgres()
+usar_postgres = usar_banco
+
+
+def nome_banco():
+    """Retorna o nome amigável do backend de persistência ativo."""
+    return "Firebase Firestore" if usar_firestore() else "JSON local"
+
+
+def _serializar_canonico(obj) -> str:
+    """Serialização determinística para detectar exatamente quais registros mudaram."""
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _limpar_para_firestore(obj):
+    """Garante tipos 100% serializáveis pelo Firestore (dict/list/str/int/float/bool/None)."""
+    return json.loads(json.dumps(obj, ensure_ascii=False, default=str))
+
+
+def _ordenar_casos(lista_casos):
+    """Mantém a mesma ordenação do PostgreSQL: ultima_atualizacao DESC NULLS LAST."""
+    def _chave(item):
+        val = item.get("ultima_atualizacao") if isinstance(item, dict) else None
+        if not val:
+            return (0, "")
+        return (1, str(val))
+
+    return sorted(lista_casos, key=_chave, reverse=True)
+
+
+def get_client():
+    """Inicializa (uma única vez) e retorna o cliente do Cloud Firestore."""
+    global _db_client
+    if _db_client is not None:
+        return _db_client
+
+    with _db_lock:
+        if _db_client is not None:
+            return _db_client
+
+        try:
+            import firebase_admin
+            from firebase_admin import credentials, firestore
+        except ImportError:
+            print("❌ firebase-admin não instalado. Execute: pip install firebase-admin")
+            raise
+
+        project_id = os.environ.get("FIREBASE_PROJECT_ID", "").strip() or None
+
+        if not firebase_admin._apps:
+            creds_dict = _carregar_credenciais_env()
+            creds_path = _encontrar_arquivo_credenciais()
+
+            if creds_dict:
+                cred = credentials.Certificate(creds_dict)
+                project_id = project_id or creds_dict.get("project_id")
+                options = {"projectId": project_id} if project_id else None
+                firebase_admin.initialize_app(cred, options=options)
+                print(f"✅ Firebase inicializado via variável de ambiente (projeto: {project_id or 'padrão'}).")
+            elif creds_path:
+                cred = credentials.Certificate(creds_path)
                 try:
-                    from psycopg2 import pool as pg_pool
-                    _pool = pg_pool.ThreadedConnectionPool(
-                        minconn=1,
-                        maxconn=5,
-                        dsn=DATABASE_URL
-                    )
-                    print("✅ Pool de conexões PostgreSQL criado com sucesso!")
-                except ImportError:
-                    print("❌ psycopg2 não instalado. Execute: pip install psycopg2-binary")
-                    raise
-                except Exception as e:
-                    print(f"❌ Erro ao criar pool PostgreSQL: {e}")
-                    raise
-    return _pool
+                    with open(creds_path, "r", encoding="utf-8") as f:
+                        project_id = project_id or json.load(f).get("project_id")
+                except Exception:
+                    pass
+                options = {"projectId": project_id} if project_id else None
+                firebase_admin.initialize_app(cred, options=options)
+                print(f"✅ Firebase inicializado via arquivo {os.path.basename(creds_path)} (projeto: {project_id or 'padrão'}).")
+            else:
+                # Credenciais padrão do ambiente (Cloud Run / Firebase App Hosting / ADC)
+                options = {"projectId": project_id} if project_id else None
+                firebase_admin.initialize_app(options=options)
+                print(f"✅ Firebase inicializado via ADC nativo (projeto: {project_id or 'padrão'}).")
+
+        if FIRESTORE_DATABASE and FIRESTORE_DATABASE != "(default)":
+            _db_client = firestore.client(database_id=FIRESTORE_DATABASE)
+        else:
+            _db_client = firestore.client()
+
+        return _db_client
 
 
-def get_conn():
-    """Obtém uma conexão do pool."""
-    return get_pool().getconn()
+def _colecao():
+    return get_client().collection(COLLECTION_NAME)
 
 
-def put_conn(conn):
-    """Devolve uma conexão ao pool."""
-    try:
-        get_pool().putconn(conn)
-    except Exception:
-        pass
+def invalidar_cache():
+    """Força recarregamento do Firestore na próxima leitura."""
+    global _cache_loaded, _cache_timestamp
+    with _cache_lock:
+        _cache_loaded = False
+        _cache_timestamp = 0.0
+
+
+def _recarregar_cache_do_firestore():
+    """Busca todos os documentos da coleção no Firestore e atualiza o cache local."""
+    global _cache_by_id, _cache_serial, _cache_loaded, _cache_timestamp
+
+    docs = _colecao().stream()
+    novo_mapa = {}
+    novo_serial = {}
+    for doc in docs:
+        dados = doc.to_dict()
+        if not isinstance(dados, dict):
+            continue
+        doc_id = str(dados.get("id") or doc.id).strip()
+        if not doc_id:
+            continue
+        dados["id"] = doc_id
+        novo_mapa[doc_id] = dados
+        novo_serial[doc_id] = _serializar_canonico(dados)
+
+    with _cache_lock:
+        _cache_by_id = novo_mapa
+        _cache_serial = novo_serial
+        _cache_loaded = True
+        _cache_timestamp = time.monotonic()
+
+    return _ordenar_casos([copy.deepcopy(v) for v in novo_mapa.values()])
+
+
+def _garantir_cache(forcar=False):
+    """Retorna os dados do cache se ainda estiverem frescos; senão consulta o Firestore."""
+    with _cache_lock:
+        agora = time.monotonic()
+        valido = _cache_loaded and (agora - _cache_timestamp) < CACHE_TTL_SECONDS
+        if valido and not forcar:
+            return _ordenar_casos([copy.deepcopy(v) for v in _cache_by_id.values()])
+
+    return _recarregar_cache_do_firestore()
 
 
 # ──────────────────────────────────────────────────────────────
 # INICIALIZAÇÃO
 # ──────────────────────────────────────────────────────────────
 def init_db():
-    """Cria a tabela e índices se não existirem."""
-    if not usar_postgres():
+    """Inicializa conexão com o Firebase Firestore e aquece o cache inicial."""
+    if not usar_firestore():
         return
-
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS casos_herdeiros (
-                    id TEXT PRIMARY KEY,
-                    dados JSONB NOT NULL,
-                    created_at TIMESTAMP DEFAULT NOW()
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_casos_status
-                    ON casos_herdeiros ((dados->>'status'));
-
-                CREATE INDEX IF NOT EXISTS idx_casos_falecido_cpf
-                    ON casos_herdeiros ((dados->'falecido'->>'cpf'));
-
-                CREATE INDEX IF NOT EXISTS idx_casos_atualizacao
-                    ON casos_herdeiros ((dados->>'ultima_atualizacao'));
-            """)
-        conn.commit()
-        print("✅ Tabela casos_herdeiros verificada/criada no PostgreSQL.")
+        get_client()
+        _recarregar_cache_do_firestore()
+        print(f"✅ Coleção '{COLLECTION_NAME}' conectada no Firebase Firestore.")
     except Exception as e:
-        conn.rollback()
-        print(f"❌ Erro ao inicializar tabelas PostgreSQL: {e}")
+        print(f"❌ Erro ao inicializar Firebase Firestore: {e}")
         raise
-    finally:
-        put_conn(conn)
 
 
 # ──────────────────────────────────────────────────────────────
 # LEITURA
 # ──────────────────────────────────────────────────────────────
 def carregar_todos():
-    """Carrega todos os registros do PostgreSQL, retornando lista de dicts."""
-    conn = get_conn()
+    """Carrega todos os registros do Firestore (com cache em memória)."""
     try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT dados FROM casos_herdeiros
-                ORDER BY (dados->>'ultima_atualizacao') DESC NULLS LAST
-            """)
-            rows = cur.fetchall()
-        return [row[0] for row in rows]
+        return _garantir_cache()
     except Exception as e:
-        print(f"⚠️ Erro ao carregar herdeiros do PostgreSQL: {e}")
-        return []
-    finally:
-        put_conn(conn)
+        print(f"⚠️ Erro ao carregar herdeiros do Firestore: {e}")
+        raise
 
 
 def carregar_por_id(caso_id):
     """Carrega um caso específico pelo ID."""
-    conn = get_conn()
+    cid = str(caso_id or "").strip().upper()
+    if not cid:
+        return None
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT dados FROM casos_herdeiros WHERE id = %s",
-                (caso_id.strip().upper(),)
-            )
-            row = cur.fetchone()
-        return row[0] if row else None
+        with _cache_lock:
+            if _cache_loaded and (time.monotonic() - _cache_timestamp) < CACHE_TTL_SECONDS:
+                encontrado = _cache_by_id.get(cid)
+                if encontrado is not None:
+                    return copy.deepcopy(encontrado)
+
+        snap = _colecao().document(cid).get()
+        if not snap.exists:
+            return None
+        dados = snap.to_dict()
+        if isinstance(dados, dict):
+            dados.setdefault("id", cid)
+        return dados
     except Exception as e:
         print(f"⚠️ Erro ao carregar herdeiro {caso_id}: {e}")
         return None
-    finally:
-        put_conn(conn)
 
 
 def contar_registros():
-    """Retorna a quantidade total de registros no banco."""
-    conn = get_conn()
+    """Retorna a quantidade total de registros na coleção."""
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM casos_herdeiros")
-            row = cur.fetchone()
-        return row[0] if row else 0
-    except Exception:
+        with _cache_lock:
+            if _cache_loaded and (time.monotonic() - _cache_timestamp) < CACHE_TTL_SECONDS:
+                return len(_cache_by_id)
+        return len(_recarregar_cache_do_firestore())
+    except Exception as e:
+        print(f"⚠️ Erro ao contar registros no Firestore: {e}")
         return 0
-    finally:
-        put_conn(conn)
 
 
 # ──────────────────────────────────────────────────────────────
-# ESCRITA
+# ESCRITA (INCREMENTAL + BATCH)
 # ──────────────────────────────────────────────────────────────
+def _commit_operacoes_em_lotes(upserts, deletes):
+    """
+    Aplica upserts [(doc_id, payload)] e deletes [doc_id] em lotes de até 450 operações
+    (limite do Firestore é 500 operações por WriteBatch).
+    """
+    client = get_client()
+    col = client.collection(COLLECTION_NAME)
+
+    ops = [("set", doc_id, payload) for doc_id, payload in upserts] + [
+        ("delete", doc_id, None) for doc_id in deletes
+    ]
+    if not ops:
+        return
+
+    for i in range(0, len(ops), BATCH_LIMIT):
+        chunk = ops[i : i + BATCH_LIMIT]
+        batch = client.batch()
+        for tipo, doc_id, payload in chunk:
+            ref = col.document(doc_id)
+            if tipo == "set":
+                batch.set(ref, payload)
+            else:
+                batch.delete(ref)
+        batch.commit()
+
+
 def salvar_todos(dados):
     """
-    Sincroniza TODA a lista de herdeiros no PostgreSQL.
-    Usa UPSERT para inserir/atualizar e remove registros que saíram da lista.
+    Sincroniza a lista completa de herdeiros no Firestore de forma incremental:
+    - Grava SOMENTE os casos novos ou modificados (economiza cota diária de escritas!)
+    - Remove SOMENTE os casos que saíram da lista
     """
-    conn = get_conn()
+    global _cache_by_id, _cache_serial, _cache_loaded, _cache_timestamp
+
     try:
-        with conn.cursor() as cur:
-            # IDs que devem existir após a operação
-            novos_ids = {caso.get("id", "") for caso in dados if caso.get("id")}
+        # Garante que temos a referência atual do banco para calcular o diff exato
+        with _cache_lock:
+            precisa_carregar = not _cache_loaded
+        if precisa_carregar:
+            _recarregar_cache_do_firestore()
 
-            # IDs atuais no banco
-            cur.execute("SELECT id FROM casos_herdeiros")
-            ids_existentes = {row[0] for row in cur.fetchall()}
+        novos_map = {}
+        novos_serial = {}
+        for caso in dados:
+            if not isinstance(caso, dict):
+                continue
+            caso_id = str(caso.get("id") or "").strip()
+            if not caso_id:
+                continue
+            limpo = _limpar_para_firestore(caso)
+            limpo["id"] = caso_id
+            novos_map[caso_id] = limpo
+            novos_serial[caso_id] = _serializar_canonico(limpo)
 
-            # Remove registros que não estão mais na lista
-            ids_remover = ids_existentes - novos_ids
-            if ids_remover:
-                cur.execute(
-                    "DELETE FROM casos_herdeiros WHERE id = ANY(%s)",
-                    (list(ids_remover),)
-                )
+        with _cache_lock:
+            ids_antigos = set(_cache_by_id.keys())
+            seriais_antigos = dict(_cache_serial)
 
-            # Upsert de cada caso
-            for caso in dados:
-                caso_id = caso.get("id", "")
-                if not caso_id:
-                    continue
-                cur.execute("""
-                    INSERT INTO casos_herdeiros (id, dados)
-                    VALUES (%s, %s::jsonb)
-                    ON CONFLICT (id) DO UPDATE SET dados = EXCLUDED.dados
-                """, (caso_id, json.dumps(caso, ensure_ascii=False, default=str)))
+        ids_novos = set(novos_map.keys())
+        ids_remover = sorted(ids_antigos - ids_novos)
+        upserts = [
+            (cid, novos_map[cid])
+            for cid in sorted(ids_novos)
+            if seriais_antigos.get(cid) != novos_serial[cid]
+        ]
 
-        conn.commit()
+        _commit_operacoes_em_lotes(upserts, ids_remover)
+
+        with _cache_lock:
+            _cache_by_id = novos_map
+            _cache_serial = novos_serial
+            _cache_loaded = True
+            _cache_timestamp = time.monotonic()
     except Exception as e:
-        conn.rollback()
-        print(f"❌ Erro ao salvar herdeiros no PostgreSQL: {e}")
+        print(f"❌ Erro ao salvar herdeiros no Firestore: {e}")
         raise
-    finally:
-        put_conn(conn)
 
 
 def salvar_caso(caso):
-    """Salva/atualiza um único caso no PostgreSQL (upsert)."""
-    caso_id = caso.get("id", "")
+    """Salva/atualiza um único caso no Firestore."""
+    caso_id = str((caso or {}).get("id") or "").strip()
     if not caso_id:
         return
 
-    conn = get_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO casos_herdeiros (id, dados)
-                VALUES (%s, %s::jsonb)
-                ON CONFLICT (id) DO UPDATE SET dados = EXCLUDED.dados
-            """, (caso_id, json.dumps(caso, ensure_ascii=False, default=str)))
-        conn.commit()
+        limpo = _limpar_para_firestore(caso)
+        limpo["id"] = caso_id
+        _colecao().document(caso_id).set(limpo)
+
+        with _cache_lock:
+            if _cache_loaded:
+                _cache_by_id[caso_id] = limpo
+                _cache_serial[caso_id] = _serializar_canonico(limpo)
     except Exception as e:
-        conn.rollback()
-        print(f"❌ Erro ao salvar caso {caso_id} no PostgreSQL: {e}")
+        print(f"❌ Erro ao salvar caso {caso_id} no Firestore: {e}")
         raise
-    finally:
-        put_conn(conn)
 
 
 def deletar_caso(caso_id):
-    """Remove um caso do PostgreSQL."""
-    conn = get_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "DELETE FROM casos_herdeiros WHERE id = %s",
-                (caso_id.strip().upper(),)
-            )
-            removidos = cur.rowcount
-        conn.commit()
-        return removidos > 0
-    except Exception as e:
-        conn.rollback()
-        print(f"❌ Erro ao deletar caso {caso_id}: {e}")
+    """Remove um caso do Firestore."""
+    cid = str(caso_id or "").strip().upper()
+    if not cid:
         return False
-    finally:
-        put_conn(conn)
+
+    try:
+        ref = _colecao().document(cid)
+        existe = ref.get().exists
+        if existe:
+            ref.delete()
+
+        with _cache_lock:
+            if _cache_loaded:
+                _cache_by_id.pop(cid, None)
+                _cache_serial.pop(cid, None)
+        return existe
+    except Exception as e:
+        print(f"❌ Erro ao deletar caso {caso_id} no Firestore: {e}")
+        return False
 
 
 # ──────────────────────────────────────────────────────────────
 # ESTATÍSTICAS
 # ──────────────────────────────────────────────────────────────
 def stats():
-    """Retorna estatísticas por status diretamente do banco (eficiente)."""
-    conn = get_conn()
+    """Retorna estatísticas por status."""
+    result = {
+        "fila_espera": 0,
+        "em_producao": 0,
+        "enviado_assinatura": 0,
+        "concluido": 0,
+        "total": 0,
+    }
     try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT
-                    COALESCE(dados->>'status', 'fila_espera') AS status,
-                    COUNT(*) AS total
-                FROM casos_herdeiros
-                GROUP BY dados->>'status'
-            """)
-            rows = cur.fetchall()
-
-        result = {
-            "fila_espera": 0,
-            "em_producao": 0,
-            "enviado_assinatura": 0,
-            "concluido": 0,
-            "total": 0
-        }
-        for status, total in rows:
-            st = (status or "fila_espera").lower()
+        casos = _garantir_cache()
+        for c in casos:
+            st = str(c.get("status") or "fila_espera").lower()
             if st in result:
-                result[st] = total
+                result[st] += 1
             else:
-                result["fila_espera"] += total
-            result["total"] += total
-
+                result["fila_espera"] += 1
+            result["total"] += 1
         return result
     except Exception as e:
-        print(f"⚠️ Erro ao calcular stats: {e}")
-        return {
-            "fila_espera": 0, "em_producao": 0,
-            "enviado_assinatura": 0, "concluido": 0, "total": 0
-        }
-    finally:
-        put_conn(conn)
+        print(f"⚠️ Erro ao calcular stats no Firestore: {e}")
+        return result
 
 
 # ──────────────────────────────────────────────────────────────
-# MIGRAÇÃO JSON → POSTGRESQL
+# MIGRAÇÃO JSON → FIRESTORE
 # ──────────────────────────────────────────────────────────────
 def migrar_de_json(dados_json):
-    """Importa lista de casos do arquivo JSON para o PostgreSQL (bulk upsert)."""
+    """Importa lista de casos de um JSON para o Firestore em lotes (bulk upsert)."""
+    global _cache_by_id, _cache_serial, _cache_loaded, _cache_timestamp
+
     if not dados_json:
         return 0
 
-    conn = get_conn()
     try:
-        inseridos = 0
-        with conn.cursor() as cur:
-            for caso in dados_json:
-                caso_id = caso.get("id", "")
-                if not caso_id:
-                    continue
-                cur.execute("""
-                    INSERT INTO casos_herdeiros (id, dados)
-                    VALUES (%s, %s::jsonb)
-                    ON CONFLICT (id) DO UPDATE SET dados = EXCLUDED.dados
-                """, (caso_id, json.dumps(caso, ensure_ascii=False, default=str)))
-                inseridos += 1
-        conn.commit()
-        print(f"✅ Migração concluída: {inseridos} registros importados para o PostgreSQL.")
-        return inseridos
+        upserts = []
+        for caso in dados_json:
+            if not isinstance(caso, dict):
+                continue
+            caso_id = str(caso.get("id") or "").strip()
+            if not caso_id:
+                continue
+            limpo = _limpar_para_firestore(caso)
+            limpo["id"] = caso_id
+            upserts.append((caso_id, limpo))
+
+        _commit_operacoes_em_lotes(upserts, [])
+
+        with _cache_lock:
+            if _cache_loaded:
+                for cid, limpo in upserts:
+                    _cache_by_id[cid] = limpo
+                    _cache_serial[cid] = _serializar_canonico(limpo)
+            else:
+                _cache_by_id = {cid: limpo for cid, limpo in upserts}
+                _cache_serial = {cid: _serializar_canonico(limpo) for cid, limpo in upserts}
+                _cache_loaded = True
+                _cache_timestamp = time.monotonic()
+
+        print(f"✅ Migração concluída: {len(upserts)} registros importados para o Firebase Firestore.")
+        return len(upserts)
     except Exception as e:
-        conn.rollback()
-        print(f"❌ Erro na migração JSON → PostgreSQL: {e}")
+        print(f"❌ Erro na migração JSON → Firestore: {e}")
         raise
-    finally:
-        put_conn(conn)

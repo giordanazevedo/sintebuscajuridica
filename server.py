@@ -245,13 +245,13 @@ def importar_herdeiros_concluidos_google():
 
 def carregar_herdeiros():
     """Lê atomicamente a lista de processos de herdeiros com auto-recuperação de backup se necessário."""
-    if db.usar_postgres():
+    if db.usar_banco():
         try:
             dados = db.carregar_todos()
             if isinstance(dados, list):
                 return dados
         except Exception as e:
-            print(f"⚠️ PostgreSQL indisponível ({e}), usando fallback JSON local.")
+            print(f"⚠️ {db.nome_banco()} indisponível ({e}), usando fallback JSON local.")
     with herdeiros_lock:
         if not os.path.exists(ARQUIVO_HERDEIROS):
             # Tenta inicializar a partir do seed do projeto
@@ -291,12 +291,12 @@ def carregar_herdeiros():
 
 def salvar_herdeiros(dados):
     """Salva com segurança atômica, backup automático e atualiza planilha Excel."""
-    if db.usar_postgres():
+    if db.usar_banco():
         try:
             db.salvar_todos(dados)
             return
         except Exception as e:
-            print(f"⚠️ Erro PostgreSQL ({e}), salvando em JSON local como fallback.")
+            print(f"⚠️ Erro {db.nome_banco()} ({e}), salvando em JSON local como fallback.")
     with herdeiros_lock:
         criar_backup_seguranca()
         # Gravação atômica em arquivo temporário
@@ -973,7 +973,7 @@ def serve_gmail_svg():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "app": "sintebuscajuridica"})
+    return jsonify({"status": "ok", "app": "sintebuscajuridica", "banco": db.nome_banco()})
 
 
 @app.route("/api/planilhas")
@@ -2217,11 +2217,11 @@ def api_restaurar_backup():
 # ----------------------------------------------------------------------
 def _inicializar_sistema():
     """Executa a carga inicial em segundo plano para liberar o Gunicorn/Flask imediatamente."""
-    # Inicializa PostgreSQL se DATABASE_URL estiver configurada
-    if db.usar_postgres():
+    # Inicializa Firebase Firestore se configurado
+    if db.usar_banco():
         try:
             db.init_db()
-            # Migra dados do JSON para PostgreSQL se o banco estiver vazio
+            # Migra dados do JSON para o banco em nuvem se estiver vazio
             if db.contar_registros() == 0:
                 json_path = ARQUIVO_HERDEIROS
                 if not os.path.exists(json_path):
@@ -2232,13 +2232,13 @@ def _inicializar_sistema():
                             dados_json = json.load(f)
                         if isinstance(dados_json, list) and len(dados_json) > 0:
                             db.migrar_de_json(dados_json)
-                            print(f"📦 Migração automática: {len(dados_json)} registros do JSON importados para PostgreSQL.")
+                            print(f"📦 Migração automática: {len(dados_json)} registros do JSON importados para {db.nome_banco()}.")
                     except Exception as e_mig:
-                        print(f"⚠️ Erro na migração automática JSON → PostgreSQL: {e_mig}")
+                        print(f"⚠️ Erro na migração automática JSON → {db.nome_banco()}: {e_mig}")
             else:
-                print(f"📊 PostgreSQL ativo com {db.contar_registros()} registros de herdeiros.")
+                print(f"📊 {db.nome_banco()} ativo com {db.contar_registros()} registros de herdeiros.")
         except Exception as e:
-            print(f"⚠️ Inicialização PostgreSQL falhou: {e}. Sistema usará JSON como fallback.")
+            print(f"⚠️ Inicialização {db.nome_banco()} falhou: {e}. Sistema usará JSON como fallback.")
 
     try:
         criar_backup_seguranca()
