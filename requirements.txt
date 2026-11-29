@@ -5,4 +5,4 @@ openpyxl
 gunicorn
 gspread
 oauth2client
-firebase-admin
+psycopg2-binary

@@ -1,14 +1,9 @@
 credentials.json
-firebase-credentials.json
-firebase_credentials.json
-*firebase-adminsdk*.json
 __pycache__/
 *.pyc
-.venv/
 dados_herdeiros.json
 herdeiros_cadastros.xlsx
 novos_cadastros_sinte.xlsx
 temp_herdeiros_concluidos.xlsx
 uploads_herdeiros/
 backups_herdeiros/
-backup_migracao_*.json
