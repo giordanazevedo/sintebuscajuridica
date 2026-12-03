@@ -2216,6 +2216,9 @@ function adicionarLinhaHerdeiro(dados = null) {
     const hCpf = dados?.cpf || '';
     const hRg = dados?.rg || '';
     const hEstadoCivil = dados?.estado_civil || 'Solteiro(a)';
+    const hProfissao = dados?.profissao || '';
+    const hEndereco = dados?.endereco || '';
+    const hObservacao = dados?.observacao || '';
     const hTel = dados?.telefone || '';
     const hEmail = dados?.email || '';
     const hPrincipal = dados?.is_principal ? 'checked' : (index === 1 ? 'checked' : '');
@@ -2235,6 +2238,30 @@ function adicionarLinhaHerdeiro(dados = null) {
                 </div>
                 <div class="form-row-2">
                     <div class="form-group">
+                        <label>Parentesco</label>
+                        <input type="text" class="form-control h-parentesco" placeholder="Filho(a), cônjuge..." value="${escapeHTML(hParentesco)}">
+                    </div>
+                    <div class="form-group">
+                        <label>CPF</label>
+                        <input type="text" class="form-control h-cpf" placeholder="000.000.000-00" value="${escapeHTML(hCpf)}">
+                    </div>
+                </div>
+                <div class="form-row-3">
+                    <div class="form-group">
+                        <label>RG</label>
+                        <input type="text" class="form-control h-rg" placeholder="RG" value="${escapeHTML(hRg)}">
+                    </div>
+                    <div class="form-group">
+                        <label>Estado Civil</label>
+                        <input type="text" class="form-control h-estado-civil" placeholder="Estado civil" value="${escapeHTML(hEstadoCivil)}">
+                    </div>
+                    <div class="form-group">
+                        <label>Profissão</label>
+                        <input type="text" class="form-control h-profissao" placeholder="Profissão" value="${escapeHTML(hProfissao)}">
+                    </div>
+                </div>
+                <div class="form-row-2">
+                    <div class="form-group">
                         <label>Telefone / WhatsApp</label>
                         <input type="text" class="form-control h-tel" placeholder="(86) 90000-0000" value="${escapeHTML(hTel)}">
                     </div>
@@ -2243,11 +2270,14 @@ function adicionarLinhaHerdeiro(dados = null) {
                         <input type="email" class="form-control h-email" placeholder="email@exemplo.com" value="${escapeHTML(hEmail)}">
                     </div>
                 </div>
-                <!-- Campos preservados de forma oculta se já existirem no registro -->
-                <input type="hidden" class="h-parentesco" value="${escapeHTML(hParentesco)}">
-                <input type="hidden" class="h-cpf" value="${escapeHTML(hCpf)}">
-                <input type="hidden" class="h-rg" value="${escapeHTML(hRg)}">
-                <input type="hidden" class="h-estado-civil" value="${escapeHTML(hEstadoCivil)}">
+                <div class="form-group">
+                    <label>Endereço</label>
+                    <input type="text" class="form-control h-endereco" placeholder="Endereço completo" value="${escapeHTML(hEndereco)}">
+                </div>
+                <div class="form-group">
+                    <label>Observação do Herdeiro</label>
+                    <input type="text" class="form-control h-observacao" placeholder="Informação complementar" value="${escapeHTML(hObservacao)}">
+                </div>
                 <div style="margin-top: 0.25rem;">
                     <label style="font-size: 0.78rem; display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer; color: var(--text-main); font-weight: 600;">
                         <input type="checkbox" class="h-principal" ${hPrincipal}>
@@ -2444,8 +2474,11 @@ if (btnSalvarCadHerdeiro) {
                     cpf: card.querySelector('.h-cpf')?.value.trim() || '',
                     rg: card.querySelector('.h-rg')?.value.trim() || '',
                     estado_civil: card.querySelector('.h-estado-civil')?.value || 'Solteiro(a)',
+                    profissao: card.querySelector('.h-profissao')?.value.trim() || '',
+                    endereco: card.querySelector('.h-endereco')?.value.trim() || '',
                     telefone: card.querySelector('.h-tel')?.value.trim() || '',
                     email: card.querySelector('.h-email')?.value.trim() || '',
+                    observacao: card.querySelector('.h-observacao')?.value.trim() || '',
                     is_principal: card.querySelector('.h-principal')?.checked || false
                 });
             }
